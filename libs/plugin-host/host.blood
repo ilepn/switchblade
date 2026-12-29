@@ -422,6 +422,7 @@ pub fn PluginInstance.close(mut inst: PluginInstance) {
 pub fn PluginInstance.zero_memory(mut inst: PluginInstance) {
     zero_store_memories(mut inst.store)
     inst.script.rt.clear()
+    inst.script.view = .None
 }
 
 /// Return true if the instance has neither trapped nor been closed.

@@ -8,10 +8,12 @@ priv const SCRIPT_HEAD: str = "const __user = function (exports, module, require
 priv const SCRIPT_SDK: str = """
 };
 const __wait = new Map(), __reqs = new Map(), __timers = new Map();
+// Actions and timers in flight: what they start belongs to nobody's query, so typing must not cancel it.
+let __busy = 0;
 let __next = 1, __queue = [], __view = null, __sent = "", __runs = new Map(), __newRuns = null;
 const __op = (op, args) => new Promise((ok, no) => {
   const id = __next++;
-  __wait.set(id, { ok, no });
+  __wait.set(id, { ok, no, run: __busy ? 0 : __cmd.run });
   __queue.push(Object.assign({ id, op }, args));
 });
 const __fail = (e) => Object.assign(new Error(e.message || e.kind), { kind: e.kind });
@@ -117,7 +119,10 @@ const refresh = () => {
 };
 const __fire = (f, ...args) => {
   if (typeof f !== "function") return;
-  void Promise.resolve().then(() => f(...args)).catch((e) => { log("error: " + __s(e && e.message)); void toast(__s(e && e.message || e)).catch(() => {}); });
+  __busy++;
+  void Promise.resolve().then(() => f(...args))
+    .catch((e) => { log("error: " + __s(e && e.message)); void toast(__s(e && e.message || e)).catch(() => {}); })
+    .then(() => { __busy--; });
 };
 // The engine has only the well-known symbols; bundled libraries also make their own as property keys.
 let __symbols = 0;
@@ -161,7 +166,7 @@ return {
       __wait.delete(r.id);
       if (!w) continue;
       if (r.err) w.no(__fail(r.err));
-      else if (r.req !== undefined) { w.run = __cmd.run; __reqs.set(r.req, w); }
+      else if (r.req !== undefined) __reqs.set(r.req, w);
       else w.ok(r.value);
     }
   },

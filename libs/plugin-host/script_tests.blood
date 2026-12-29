@@ -115,3 +115,37 @@ test "script: syntax errors and imports are rejected at install time" {
     assert validate_wasm(std.bytes.of_str("import x from 'left-pad'; export default x"), 16) is .Err(_)
     assert validate_wasm(std.bytes.of_str("export const main = () => 'ok' as string"), 16) is .Ok(_)
 }
+
+test "script: typing does not cancel a request started by an action" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        let src = "export function main({ query }) { return [{ id: 'x', title: query, actions: [{ title: 'Send', run: async () => { await null; const r = await fetch('https://x.test/', { method: 'POST' }); toast(await r.text()); } }] }]; }"
+        let .Ok((inst, _)) = st_spawn(src, plugin.Grants { http: ["x.test"], notify: true }) else { assert false; return }
+        let .Ok(acted) = inst.send_event(.Action { id: "a0", item_id: "x" }, st_turn()) else { assert false; return }
+        let .Ok(_) = inst.send_event(.Query { text: "typed", composing: false }, st_turn()) else { assert false; return }
+        let .Ok(done) = inst.send_event(st_done(st_http(acted)[0].req_id, "sent"), st_turn()) else { assert false; return }
+        assert done.effects.len() == 1
+        assert done.effects[0] is .Toast { message: "sent" }
+    }
+}
+
+test "script: a widget trigger renders a card from the matching export" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        let src = "export async function topStory() { const r = await fetch('https://x.test/'); return { title: 'HN', value: await r.text(), command: 'top' }; }"
+        let ctx = plugin.InitContext { trigger: .Widget { name: "top-story" }, plugin: plugin.Info { slug: "t", version: "1" } }
+        let .Ok((inst, first)) = PluginInstance.spawn(std.bytes.of_str(src), plugin.Grants { http: ["x.test"] }, Config {}, PluginKv.new(), PluginKv.new(), ctx, st_turn()) else { assert false; return }
+        let .Ok(_) = inst.send_event(st_done(st_http(first)[0].req_id, "Story"), st_turn()) else { assert false; return }
+        let .Ok(.Widget(card)) = inst.render_view(0, 0) else { assert false; return }
+        assert card.value == "Story"
+        assert card.command == "top"
+        assert !card.loading
+    }
+}
+
+test "script: a long run of one-at-a-time store reads fits in a turn" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        let src = "export async function main() { let n = 0; for (let i = 0; i < 80; i++) if (await store.get('k' + i) === undefined) n++; return [String(n)]; }"
+        let .Ok((inst, _)) = st_spawn(src, plugin.Grants { store: true }) else { assert false; return }
+        let .Ok(.List(view)) = inst.render_view(0, 0) else { assert false; return }
+        assert view.sections[0].items[0].title == "80"
+    }
+}
