@@ -1,0 +1,82 @@
+/// `plugin-bench <plugin> <http-body> [rounds]`: spawn, network reply, render and key press timings.
+namespace plugin.bench
+
+priv struct Lap {
+    name: str
+    ns: Vec<u64>
+}
+
+priv fn report(lap: Lap) needs { std.sys.Stdio } {
+    let sorted = lap.ns.clone()
+    sorted.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) })
+    let n = sorted.len()
+    if n == 0 { return }
+    std.sys.Stdio.eprintln("  ${lap.name}: median ${sorted[n / 2] / 1000} us, worst ${sorted[n - 1] / 1000} us")
+}
+
+priv fn rss() -> str needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read("/proc/self/status")).ok() ?? return "?"
+    for line in std.text.split(std.text.from_utf8_lossy(bytes), "\n") {
+        if line.starts_with("VmRSS") { return line.clone() }
+    }
+    "?"
+}
+
+priv fn http_id(outcome: plugin.host.TurnOutcome) -> Option<plugin.ReqId> {
+    for e in outcome.effects { if e is .HttpSend(h) { return .Some(h.req_id) } }
+    .None
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let path = std.sys.Env.arg(0) ?? return
+    let body = (try std.sys.Fs.read(std.sys.Env.arg(1) ?? "")).ok() ?? []
+    let rounds = (try std.text.parse_u64(std.sys.Env.arg(2) ?? "1")).ok() ?? 1
+    let code = (try std.sys.Fs.read(path)).ok() ?? return
+    let grants = plugin.Grants { http: ["hn.algolia.com"], clipboard: .Write, store: true, notify: true, open_schemes: ["https://"], memory_mb: 16 }
+    let ctx = plugin.InitContext { trigger: .Command { name: "top", arg: "" }, plugin: plugin.Info { slug: "b", version: "1" } }
+    let turn = plugin.host.TurnInput { now_ms: 1, mono_ms: 1 }
+    let spawn = Lap { name: "open", ns: [] }
+    let reply = Lap { name: "network reply", ns: [] }
+    let view = Lap { name: "render", ns: [] }
+    let key = Lap { name: "key press", ns: [] }
+    std.sys.Stdio.eprintln("$path (${code.len()} bytes) before ${rss()}")
+    let kept: Vec<plugin.host.PluginInstance> = []
+    provide { plugin.host.Entropy.Deterministic } {
+        for _i in 0..rounds {
+            let t0 = std.sys.Clock.now()
+            match plugin.host.PluginInstance.spawn(code, grants, plugin.host.Config {}, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn) {
+                .Err(trap) => {
+                    std.sys.Stdio.eprintln("  stopped after ${(std.sys.Clock.now() - t0) / 1_000_000} ms: ${trap.reason}")
+                    return
+                },
+                .Ok((inst, first)) => {
+                    spawn.ns.push(std.sys.Clock.now() - t0)
+                    if http_id(first) is .Some(id) {
+                        let t1 = std.sys.Clock.now()
+                        let _ = inst.send_event(.HttpDone { id, result: .Ok(plugin.HttpResponse { status: 200, body: body.clone() }) }, turn)
+                        reply.ns.push(std.sys.Clock.now() - t1)
+                    }
+                    let t2 = std.sys.Clock.now()
+                    let shown = inst.render_view(0, 0)
+                    view.ns.push(std.sys.Clock.now() - t2)
+                    if kept.is_empty() && shown is .Ok(.List(list)) {
+                        let count: u64 = 0
+                        for s in list.sections { count += s.items.len() }
+                        std.sys.Stdio.eprintln("  $count items, error '${list.error}'")
+                    }
+                    let t3 = std.sys.Clock.now()
+                    let _ = inst.send_event(.Query { text: "blood", composing: false }, turn)
+                    let _ = inst.render_view(0, 0)
+                    key.ns.push(std.sys.Clock.now() - t3)
+                    if inst.last_trap() is .Some(trap) { std.sys.Stdio.eprintln("  trap: ${trap.reason}") }
+                    if kept.len() < 10 { kept.push(move inst) }
+                },
+            }
+        }
+    }
+    report(spawn)
+    report(reply)
+    report(view)
+    report(key)
+    std.sys.Stdio.eprintln("  ${kept.len()} open instances ${rss()}")
+}

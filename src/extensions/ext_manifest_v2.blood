@@ -19,10 +19,15 @@ priv struct ExtV2Seen {
     widget_diags: Vec<ExtDiagnostic> = []
 }
 
-/// True when `rel` is a safe relative `.wasm` path (no leading slash, `\`, `:`, NUL, empty, or `..` segment).
+/// True for a WebAssembly module or a script plugin's source file.
+priv fn ext_plugin_file(path: str) -> bool {
+    path.ends_with(".wasm") || path.ends_with(".ts") || path.ends_with(".js")
+}
+
+/// True when `rel` is a safe relative plugin path (no leading slash, `\`, `:`, NUL, empty, or `..` segment).
 priv fn ext_wasm_rel_valid(rel: str) -> bool {
     if rel.len() <= 5 || rel.len() > 512 { return false }
-    if !rel.ends_with(".wasm") { return false }
+    if !ext_plugin_file(rel) { return false }
     let first = rel.byte(0)
     if first == '/' || first == '\\' { return false }
     for i: u64 in 0..rel.len() {

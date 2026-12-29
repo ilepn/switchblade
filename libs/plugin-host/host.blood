@@ -111,6 +111,7 @@ pub struct PluginInstance {
     priv cur_input: Vec<u8>
     priv cur_output: Vec<u8>
     priv last_reply: Vec<u8>
+    priv script: Script
 }
 
 priv fn make_engine_config(memory_mb: u32, config: Config) -> bwasm.Config {
@@ -127,6 +128,7 @@ priv fn make_engine_config(memory_mb: u32, config: Config) -> bwasm.Config {
 /// Validate and compile a WebAssembly module under the plugin host's memory and fuel limits
 /// without instantiating it or executing guest code.
 pub fn validate_wasm(wasm_bytes: [u8], memory_mb: u32) -> Result<(), str> {
+    if is_script(wasm_bytes) { return script_validate(wasm_bytes) }
     if wasm_bytes.len() < 8
         || wasm_bytes[0] != 0x00 || wasm_bytes[1] != 0x61 || wasm_bytes[2] != 0x73 || wasm_bytes[3] != 0x6d
         || wasm_bytes[4] != 0x01 || wasm_bytes[5] != 0x00 || wasm_bytes[6] != 0x00 || wasm_bytes[7] != 0x00 {
@@ -149,7 +151,10 @@ pub fn PluginInstance.spawn(
     secrets: PluginKv,
     init_context: plugin.InitContext,
     turn: TurnInput,
-) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy } {
+) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy, std.sys.Clock } {
+    if is_script(wasm_bytes) {
+        return script_spawn(wasm_bytes, grants, config, kv, secrets, init_context, turn)
+    }
     let engine_config = make_engine_config(grants.memory_mb, config)
 
     let compiled: bwasm.Module = try { bwasm.compile_with(wasm_bytes, engine_config)? } catch {
@@ -234,6 +239,7 @@ pub fn PluginInstance.spawn(
         cur_input: [],
         cur_output: [],
         last_reply: [],
+        script: script_none(),
     }
 
     let empty_args: Vec<bwasm.Val> = []
@@ -298,7 +304,7 @@ pub fn PluginInstance.send_event(
     mut inst: PluginInstance,
     event: plugin.Event,
     turn: TurnInput,
-) -> Result<TurnOutcome, plugin.TrapInfo> needs { Entropy } {
+) -> Result<TurnOutcome, plugin.TrapInfo> needs { Entropy, std.sys.Clock } {
     if !inst.is_alive() {
         return .Err(dead_trap(inst, turn.now_ms))
     }
@@ -320,6 +326,7 @@ pub fn PluginInstance.send_event(
         },
         _ => {},
     }
+    if inst.script.active { return script_event(mut inst, event, turn) }
 
     let encoded = plugin.encode_event(event)
     let fuel_limit: u64 = inst.config.event_fuel
@@ -368,6 +375,7 @@ pub fn PluginInstance.render_view(
     if !inst.is_alive() {
         return .Err(dead_trap(inst, now_ms))
     }
+    if inst.script.active { return .Ok(plugin.sanitize_view(inst.script.view)) }
     let fuel_limit: u64 = inst.config.view_fuel
     inst.cur_input.clear()
     inst.cur_output.clear()
@@ -413,6 +421,7 @@ pub fn PluginInstance.close(mut inst: PluginInstance) {
 /// Zero every byte of every guest linear memory in `inst.store.memories`.
 pub fn PluginInstance.zero_memory(mut inst: PluginInstance) {
     zero_store_memories(mut inst.store)
+    inst.script.rt.clear()
 }
 
 /// Return true if the instance has neither trapped nor been closed.

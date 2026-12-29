@@ -30,7 +30,7 @@ pub layer Extensions.Live: Extensions needs { switchblade_host.DesktopHost, std.
     }
 
     fn read_wasm(path: str) -> Vec<u8> {
-        if path.len() == 0 || path.len() >= 4096 || !std.text.lower(path).ends_with(".wasm") { return [] }
+        if path.len() == 0 || path.len() >= 4096 || !ext_plugin_file(std.text.lower(path)) { return [] }
         // std.sys.Fs.stat uses lstat semantics, so symlinks report FileKind.Symlink.
         let meta = (try std.sys.Fs.stat(path)).ok() ?? return []
         if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > EXT_MAX_WASM_BYTES { return [] }

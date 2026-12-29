@@ -1,0 +1,236 @@
+/// Script plugins: a TypeScript or JavaScript module run by Psychoscript behind `PluginInstance`.
+///
+/// One turn is: deliver the event, then repeatedly collect the module's queued host calls, run each
+/// through `dispatch_host_call` (the same grants as WebAssembly plugins) and hand the replies back,
+/// until nothing is queued. A promise that waits for the network simply stays pending between turns.
+namespace plugin.host
+
+priv const SCRIPT_MAX_SOURCE: u64 = 1_048_576
+priv const SCRIPT_MAX_STEPS: u64 = 5_000_000
+priv const SCRIPT_CALL_MS: u64 = 250
+priv const SCRIPT_TURN_NS: u64 = 250_000_000
+priv const SCRIPT_MAX_ROUNDS: u64 = 64
+priv const SCRIPT_MAX_CALLS: u64 = 1024
+priv const SCRIPT_JSON_DEPTH: u64 = 64
+priv const CLIP_READ_BYTES: u32 = 1_048_576
+
+/// The script half of a `PluginInstance`; inactive for WebAssembly plugins.
+priv struct Script {
+    active: bool
+    /// Zero or one runtime: emptied on close, and changed in place, which an `Option` cannot be.
+    rt: Vec<ps.Runtime>
+    view: plugin.View
+}
+
+priv fn script_none() -> Script {
+    Script { active: false, rt: [], view: .None }
+}
+
+/// True when `bytes` is source text rather than a binary module.
+priv fn is_script(bytes: [u8]) -> bool {
+    if bytes.len() == 0 || bytes[0] < 9 || bytes[0] >= 128 { return false }
+    for b in bytes { if b == 0 { return false } }
+    true
+}
+
+/// The full program for a plugin source, or why it cannot be loaded.
+priv fn script_program(bytes: [u8]) -> Result<str, str> {
+    // Plain JavaScript first: type stripping can misread minified code such as `a<b>(c)`.
+    let source = std.text.from_utf8_lossy(bytes)
+    let lowered = ps.ps_lower_esm_to_cjs(source, false, SCRIPT_MAX_SOURCE)
+    if !lowered.ok { lowered = ps.ps_lower_esm_to_cjs(source, true, SCRIPT_MAX_SOURCE) }
+    if !lowered.ok { return .Err(lowered.error.clone()) }
+    if lowered.deps.len() > 0 {
+        return .Err("cannot import '${lowered.deps[0].specifier}': bundle dependencies into the plugin file")
+    }
+    .Ok("$SCRIPT_HEAD${lowered.code}$SCRIPT_SDK")
+}
+
+priv fn script_validate(bytes: [u8]) -> Result<(), str> {
+    match script_program(bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn script_spawn(
+    bytes: [u8],
+    grants: plugin.Grants,
+    config: Config,
+    kv: PluginKv,
+    secrets: PluginKv,
+    ctx: plugin.InitContext,
+    turn: TurnInput,
+) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy, std.sys.Clock } {
+    let program = match script_program(bytes) {
+        .Ok(text) => text,
+        .Err(reason) => return .Err(make_trap(reason, 0, turn.now_ms)),
+    }
+    let rt = ps.rt_new()
+    let limits = ps.diag_limits_default()
+    limits.has_max_steps = true
+    limits.max_steps = SCRIPT_MAX_STEPS
+    limits.has_max_heap_bytes = true
+    limits.max_heap_bytes = std.num.clamp(grants.memory_mb, MIN_MEMORY_MB, MAX_MEMORY_MB).to_u64() * 1_048_576
+    limits.has_timeout_ms = true
+    limits.timeout_ms = SCRIPT_CALL_MS
+    limits.max_source_bytes = SCRIPT_MAX_SOURCE + 65_536
+    if ps.rt_set_limits(mut rt, limits) is .Some(reason) {
+        return .Err(make_trap(reason, 0, turn.now_ms))
+    }
+    let started = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        ps.rt_session_start(mut rt, program)
+    }
+    if !started.ok { return .Err(make_trap(started.error.message, 0, turn.now_ms)) }
+
+    let inst = PluginInstance {
+        store: bwasm.Store.new(make_engine_config(grants.memory_mb, config)),
+        inst_id: 0,
+        handle: 0,
+        grants: grants.clone(),
+        config: config,
+        kv: kv.clone(),
+        secrets: secrets.clone(),
+        timers: PluginTimers.new(),
+        logs: LogRing.new(),
+        next_req_id: 1,
+        in_flight_http: [],
+        trapped: false,
+        last_trap: .None,
+        closed: false,
+        fa_init: 0,
+        fa_update: 0,
+        fa_view: 0,
+        cur_input: [],
+        cur_output: [],
+        last_reply: [],
+        script: Script { active: true, rt: [move rt], view: .None },
+    }
+    match script_turn(mut inst, script_init_json(ctx), ctx.trigger is .Command { .. }, turn) {
+        .Ok(outcome) => .Ok((move inst, move outcome)),
+        .Err(trap) => .Err(move trap),
+    }
+}
+
+priv fn script_event(mut inst: PluginInstance, event: plugin.Event, turn: TurnInput) -> Result<TurnOutcome, plugin.TrapInfo> needs { Entropy, std.sys.Clock } {
+    let text = script_event_json(event)
+    if text.is_empty() { return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] }) }
+    script_turn(mut inst, text, plugin.event_is_user_gesture(event), turn)
+}
+
+priv fn script_call(mut inst: PluginInstance, name: str, args: str) -> Result<str, str> needs { std.sys.Clock } {
+    if inst.script.rt.is_empty() { return .Err("script is not loaded") }
+    let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        ps.rt_session_call(mut inst.script.rt[0], name, args)
+    }
+    if !out.ok { return .Err(out.error.message.clone()) }
+    if out.truncated { return .Err("script result exceeds the output limit") }
+    .Ok(out.value_json.clone())
+}
+
+/// Each engine call has its own step budget, so the turn as a whole is bounded here: by rounds, by
+/// host calls and by elapsed time.
+priv fn script_turn(mut inst: PluginInstance, event: str, gesture: bool, turn: TurnInput) -> Result<TurnOutcome, plugin.TrapInfo> needs { Entropy, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let outcome = TurnOutcome { dirty: false, effects: [], pending_events: [] }
+    if script_call(mut inst, "event", "[$event]") is .Err(reason) {
+        return .Err(record_trap_with_fuel(mut inst, reason, 0, turn.now_ms))
+    }
+    let calls: u64 = 0
+    for _round in 0..SCRIPT_MAX_ROUNDS {
+        let text = match script_call(mut inst, "flush", "[]") {
+            .Ok(value) => value,
+            .Err(reason) => return .Err(record_trap_with_fuel(mut inst, reason, 0, turn.now_ms)),
+        }
+        let root = match try std.json.decode_value_bytes(text, SCRIPT_JSON_DEPTH) {
+            .Ok(value) => value,
+            .Err(bad) => return .Err(record_trap_with_fuel(mut inst, "invalid script output: ${bad.format()}", 0, turn.now_ms)),
+        }
+        if js_get(root, "view") is .Some(view) {
+            match script_view(view) {
+                .Ok(decoded) => {
+                    inst.script.view = move decoded
+                    outcome.dirty = true
+                },
+                .Err(reason) => return .Err(record_trap_with_fuel(mut inst, reason, 0, turn.now_ms)),
+            }
+        }
+        let queue = js_list(root, "q")
+        if queue.is_empty() { return .Ok(move outcome) }
+        calls += queue.len()
+        if calls > SCRIPT_MAX_CALLS || std.sys.Clock.now() - started > SCRIPT_TURN_NS { break }
+        let replies: str = "[["
+        for i in 0..queue.len() {
+            if i > 0 { replies.push(",") }
+            replies.push(script_dispatch(mut inst, queue[i], gesture, turn, mut outcome))
+        }
+        replies.push("]]")
+        if script_call(mut inst, "reply", replies) is .Err(reason) {
+            return .Err(record_trap_with_fuel(mut inst, reason, 0, turn.now_ms))
+        }
+    }
+    .Err(record_trap_with_fuel(mut inst, "script exceeded its budget for one turn", 0, turn.now_ms))
+}
+
+priv fn script_dispatch(mut inst: PluginInstance, call: std.json.Value, gesture: bool, turn: TurnInput, mut outcome: TurnOutcome) -> str needs { Entropy } {
+    let id = js_u64(call, "id")
+    let reply: plugin.HostReply = match script_host_call(call) {
+        .Some(host_call) => dispatch_host_call(mut inst, host_call, turn, gesture, mut outcome),
+        .None => .Err(plugin.Error { kind: .InvalidInput, detail: "unknown host call" }),
+    }
+    match reply {
+        .Req(req) => "{\"id\":$id,\"req\":${req.raw}}",
+        .Err(error) => "{\"id\":$id,\"err\":${script_error_json(error)}}",
+        .Timer(timer) => "{\"id\":$id,\"value\":${timer.raw}}",
+        .OptBytes(.Some(bytes)) => "{\"id\":$id,\"value\":${js_quote(std.text.from_utf8_lossy(bytes))}}",
+        .OptText(.Some(text)) => "{\"id\":$id,\"value\":${js_quote(text)}}",
+        .Clip(clip) => "{\"id\":$id,\"value\":${js_quote(clip.text)}}",
+        _ => "{\"id\":$id,\"value\":null}",
+    }
+}
+
+priv fn script_host_call(call: std.json.Value) -> Option<plugin.HostCall> {
+    let op = js_str(call, "op")
+    let key = js_str(call, "key")
+    let text = js_str(call, "text")
+    if op == "http" {
+        let secret = js_get(call, "secret") ?? .Null
+        let query: Vec<plugin.QueryParam> = []
+        for pair in js_pairs(call, "query") { query.push(plugin.QueryParam { name: pair.0.clone(), value: pair.1.clone() }) }
+        let headers: Vec<plugin.Header> = []
+        for pair in js_pairs(call, "headers") { headers.push(plugin.Header { name: pair.0.clone(), value: pair.1.clone() }) }
+        return .Some(.HttpSend(plugin.HttpRequest {
+            method: js_str(call, "method"),
+            url: js_str(call, "url"),
+            query: move query,
+            headers: move headers,
+            body: std.bytes.of_str(js_str(call, "body")),
+            timeout_ms: js_u32(call, "timeout"),
+            secret_header: js_str(secret, "header"),
+            secret_key: js_str(secret, "key"),
+            secret_prefix: js_str(secret, "prefix"),
+        }))
+    }
+    if op == "httpCancel" { return .Some(.HttpCancel(plugin.ReqId { raw: js_u64(call, "req") })) }
+    if op == "clipRead" { return .Some(.ClipRead { max_bytes: CLIP_READ_BYTES }) }
+    if op == "clipWrite" { return .Some(.ClipWrite { clip: plugin.Clip { text }, ttl_ms: 0 }) }
+    if op == "clipPaste" { return .Some(.ClipPaste { clip: plugin.Clip { text }, hide: true }) }
+    if op == "storeGet" { return .Some(.StoreGet { key }) }
+    if op == "storeSet" {
+        return .Some(.StoreCommit {
+            ops: [plugin.StoreOp { key, value: .Some(std.bytes.of_str(js_str(call, "value"))) }],
+            expect_rev: .None,
+        })
+    }
+    if op == "storeDelete" { return .Some(.StoreCommit { ops: [plugin.StoreOp { key, value: .None }], expect_rev: .None }) }
+    if op == "secretGet" { return .Some(.SecretGet { key }) }
+    if op == "secretSet" { return .Some(.SecretSet { key, value: js_str(call, "value") }) }
+    if op == "toast" { return .Some(.NotifyToast { message: js_str(call, "message") }) }
+    if op == "open" { return .Some(.ShellOpenUrl { url: js_str(call, "url") }) }
+    if op == "close" { return .Some(.ShellClosePanel) }
+    if op == "after" { return .Some(.TimerAfter { ms: js_u32(call, "ms") }) }
+    if op == "every" { return .Some(.TimerEvery { ms: js_u32(call, "ms") }) }
+    if op == "timerCancel" { return .Some(.TimerCancel(plugin.TimerId { raw: js_u64(call, "timer") })) }
+    if op == "log" { return .Some(.LogWrite { level: .Info, message: js_str(call, "message") }) }
+    .None
+}

@@ -1,0 +1,25 @@
+schema = 2
+abi = 1
+slug = "hackernews-ts"
+title = "Hacker News TS"
+version = "0.1.0"
+icon = "newspaper"
+tint = "amber"
+wasm = "plugin.ts"
+
+[capabilities]
+http = ["hn.algolia.com"]
+clipboard = "write"
+notify = true
+open = ["https://", "http://"]
+
+[[commands]]
+name = "top"
+title = "Hacker News TS"
+mode = "view"
+keywords = ["hn", "news", "ycombinator"]
+
+[[widgets]]
+name = "top-story"
+title = "Hacker News TS"
+refresh_s = 300

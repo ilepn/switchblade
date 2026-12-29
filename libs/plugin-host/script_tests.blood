@@ -1,0 +1,117 @@
+/// Script plugins driven through the same `PluginInstance` calls the launcher makes.
+namespace plugin.host
+
+priv fn st_ctx(name: str) -> plugin.InitContext {
+    plugin.InitContext { trigger: .Command { name: name.clone(), arg: "" }, plugin: plugin.Info { slug: "t", version: "1" } }
+}
+
+priv fn st_turn() -> TurnInput { TurnInput { now_ms: 1000, mono_ms: 1000 } }
+
+priv fn st_spawn(src: str, grants: plugin.Grants) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy, std.sys.Clock } {
+    PluginInstance.spawn(std.bytes.of_str(src), grants, Config {}, PluginKv.new(), PluginKv.new(), st_ctx("main"), st_turn())
+}
+
+priv fn st_done(id: plugin.ReqId, body: str) -> plugin.Event {
+    .HttpDone { id, result: .Ok(plugin.HttpResponse { status: 200, body: std.bytes.of_str(body) }) }
+}
+
+priv fn st_http(outcome: TurnOutcome) -> Vec<OutboundHttp> {
+    let out: Vec<OutboundHttp> = []
+    for e in outcome.effects { if e is .HttpSend(h) { out.push(h.clone()) } }
+    out
+}
+
+/// The trap reason of a plugin that must be stopped, or an empty string if it ran.
+priv fn st_trap(src: str) -> str needs { Entropy, std.sys.Clock } {
+    match st_spawn(src, plugin.Grants { store: true }) {
+        .Ok(_) => "",
+        .Err(trap) => trap.reason.clone(),
+    }
+}
+
+test "script: two concurrent requests settle out of order into one list with working actions" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        let src = "export async function main({ query }) { const [a, b] = await Promise.all(['a', 'b'].map(async (k) => (await fetch('https://x.test/' + k, { query: { q: query } })).json())); return [a, b].map((r) => ({ id: r.id, title: r.id + query, actions: [{ title: 'Copy', run: () => clipboard.copy(r.id) }] })); }"
+        let .Ok((inst, first)) = st_spawn(src, plugin.Grants { http: ["x.test"], clipboard: .Write }) else { assert false; return }
+        let sent = st_http(first)
+        assert sent.len() == 2
+        assert sent[1].url == "https://x.test/b?q="
+        let .Ok(.List(waiting)) = inst.render_view(0, 0) else { assert false; return }
+        assert waiting.loading
+        let .Ok(_) = inst.send_event(st_done(sent[1].req_id, "{\"id\":\"B\"}"), st_turn()) else { assert false; return }
+        let .Ok(done) = inst.send_event(st_done(sent[0].req_id, "{\"id\":\"A\"}"), st_turn()) else { assert false; return }
+        assert done.dirty
+        let .Ok(.List(list)) = inst.render_view(0, 0) else { assert false; return }
+        assert !list.loading
+        assert list.sections[0].items.len() == 2
+        assert list.sections[0].items[0].title == "A"
+        let .Ok(acted) = inst.send_event(.Action { id: list.sections[0].items[1].actions[0].id.clone(), item_id: "B" }, st_turn()) else { assert false; return }
+        let .ClipWrite { clip, .. } = acted.effects[0] else { assert false; return }
+        assert clip.text == "B"
+    }
+}
+
+test "script: a new query cancels the previous request and ignores its result" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        let src = "export async function main({ query }) { return (await fetch('https://x.test/?' + query)).text(); }"
+        let .Ok((inst, first)) = st_spawn(src, plugin.Grants { http: ["x.test"] }) else { assert false; return }
+        let old = st_http(first)[0].req_id
+        let .Ok(second) = inst.send_event(.Query { text: "z", composing: false }, st_turn()) else { assert false; return }
+        assert inst.in_flight_count() == 1
+        let .Ok(late) = inst.send_event(st_done(old, "old"), st_turn()) else { assert false; return }
+        assert !late.dirty
+        let .Ok(_) = inst.send_event(st_done(st_http(second)[0].req_id, "new"), st_turn()) else { assert false; return }
+        let .Ok(.Detail(detail)) = inst.render_view(0, 0) else { assert false; return }
+        assert detail.markdown == "new"
+    }
+}
+
+test "script: ungranted hosts, clipboard and storage are refused and reported in the view" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        for call in ["fetch('https://evil.test/')", "clipboard.read()", "store.get('k')", "secrets.get('k')", "open('file:///etc/passwd')"] {
+            let .Ok((inst, outcome)) = st_spawn("export async function main() { await $call; return 'leaked'; }", plugin.Grants { http: ["x.test"], open_schemes: ["https://"] }) else { assert false; return }
+            assert outcome.effects.is_empty()
+            let .Ok(.List(list)) = inst.render_view(0, 0) else { assert false; return }
+            assert !list.error.is_empty()
+        }
+    }
+}
+
+test "script: storage, timers and form submission work" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        let src = "let n = 0; export async function main() { n = (await store.get('n')) ?? 5; setTimeout(() => { n++; refresh(); }, 50); return { fields: [{ id: 'name', label: 'n=' + n }], submit: async (f) => { await store.set('n', f.name.length); refresh(); } }; }"
+        let .Ok((inst, _)) = st_spawn(src, plugin.Grants { store: true }) else { assert false; return }
+        assert inst.next_timer_ms() == .Some(1050)
+        let .Ok(out) = inst.send_event(.Submit { fields: [plugin.FieldEntry { id: "name", value: .Text("abc") }] }, st_turn()) else { assert false; return }
+        assert out.effects[0] is .StoreDirty
+        let .Ok(.Form(form)) = inst.render_view(0, 0) else { assert false; return }
+        let .Text { label, .. } = form.fields[0] else { assert false; return }
+        assert label == "n=3"
+    }
+}
+
+test "script: runaway code is stopped within the turn budget and leaves the plugin dead" {
+    provide { Entropy.Deterministic, std.sys.Clock.Live } {
+        for src in [
+            "export function main() { while (true) {} }",
+            "export async function main() { for (;;) await store.get('x'); }",
+            "export async function main() { for (;;) await null; }",
+            "export function main() { const a = []; for (;;) a.push('x'.repeat(100000) + a.length); }",
+            "export function main() { refresh(); }",
+            "export function main() { for (;;) { try { /^(a+)+$/.test('a'.repeat(40) + '!'); } catch {} } }",
+            "while (true) {} export function main() {}",
+        ] {
+            let started = std.sys.Clock.now()
+            let reason = st_trap(src)
+            let ms = (std.sys.Clock.now() - started) / 1_000_000
+            assert !reason.is_empty()
+            assert ms < 3000
+        }
+    }
+}
+
+test "script: syntax errors and imports are rejected at install time" {
+    assert validate_wasm(std.bytes.of_str("export function main( {"), 16) is .Err(_)
+    assert validate_wasm(std.bytes.of_str("import x from 'left-pad'; export default x"), 16) is .Err(_)
+    assert validate_wasm(std.bytes.of_str("export const main = () => 'ok' as string"), 16) is .Ok(_)
+}

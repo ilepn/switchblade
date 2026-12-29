@@ -2,9 +2,11 @@
 Package {
     name: "plugin.host"
     caps: []
+    test_caps: [.Clock]
     deps: [
         Dep { name: "bwasm" }
         Dep { name: "plugin" }
+        Dep { name: "psychoscript", caps: [] }
     ]
     batches: [
         Batch { name: "plugin.host", include: ["libs/plugin-host/*.blood"], exclude: ["libs/plugin-host/*_tests.blood"] }

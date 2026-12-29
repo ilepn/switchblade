@@ -1,0 +1,7 @@
+/// Compares a WebAssembly plugin with a script plugin through the same `PluginInstance` calls.
+Package {
+    name: "plugin.bench"
+    entry: "plugin.bench.main"
+    deps: [Dep { name: "plugin" }, Dep { name: "plugin.host" }]
+    caps: [.Fs, .Env, .Stdio, .Clock]
+}

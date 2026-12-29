@@ -1,0 +1,177 @@
+/// JavaScript side of the script plugin engine: the promise-based SDK and the view normaliser.
+///
+/// The user's module is compiled first, on line 1, so error positions match the plugin's own file.
+namespace plugin.host
+
+priv const SCRIPT_HEAD: str = "const __user = function (exports, module, require, Symbol, globalThis) { "
+
+priv const SCRIPT_SDK: str = """
+};
+const __wait = new Map(), __reqs = new Map(), __timers = new Map();
+let __next = 1, __queue = [], __view = null, __sent = "", __runs = new Map(), __newRuns = null;
+const __op = (op, args) => new Promise((ok, no) => {
+  const id = __next++;
+  __wait.set(id, { ok, no });
+  __queue.push(Object.assign({ id, op }, args));
+});
+const __fail = (e) => Object.assign(new Error(e.message || e.kind), { kind: e.kind });
+
+const fetch = async (url, o = {}) => {
+  const pairs = (x) => Object.entries(x || {}).map(([k, v]) => [k, String(v)]);
+  const body = o.body === undefined ? "" : typeof o.body === "string" ? o.body : JSON.stringify(o.body);
+  const r = await __op("http", { url, method: o.method || "GET", query: pairs(o.query), headers: pairs(o.headers), body, timeout: o.timeout || 0, secret: o.secret || null });
+  return { status: r.status, ok: r.status >= 200 && r.status < 300, headers: r.headers, text: async () => r.body, json: async () => JSON.parse(r.body) };
+};
+const clipboard = {
+  read: () => __op("clipRead"),
+  copy: (text) => __op("clipWrite", { text: String(text) }),
+  paste: (text) => __op("clipPaste", { text: String(text) }),
+};
+const store = {
+  get: async (key) => { const v = await __op("storeGet", { key }); return v === null ? undefined : JSON.parse(v); },
+  set: (key, value) => __op("storeSet", { key, value: JSON.stringify(value) }),
+  delete: (key) => __op("storeDelete", { key }),
+};
+const secrets = { get: (key) => __op("secretGet", { key }), set: (key, value) => __op("secretSet", { key, value }) };
+const toast = (message) => __op("toast", { message: String(message) });
+const open = async (url) => { await __op("open", { url }); await __op("close"); };
+const close = () => __op("close");
+const log = (...a) => { void __op("log", { message: a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ") }); };
+const __timer = (op, f, ms) => {
+  const h = { f, id: 0, off: false, every: op === "every" };
+  void __op(op, { ms: Math.max(16, Math.floor(ms || 0)) }).then((t) => {
+    if (h.off) return __op("timerCancel", { timer: t });
+    h.id = t;
+    __timers.set(t, h);
+  });
+  return h;
+};
+const setTimeout = (f, ms) => __timer("after", f, ms);
+const setInterval = (f, ms) => __timer("every", f, ms);
+const clearTimeout = (h) => {
+  if (!h || h.off) return;
+  h.off = true;
+  if (h.id) { __timers.delete(h.id); void __op("timerCancel", { timer: h.id }); }
+};
+const clearInterval = clearTimeout;
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+const __s = (x) => x === undefined || x === null ? "" : String(x);
+const __acts = (owner, list) => (list || []).map((a, i) => {
+  const id = __s(a.id) || "a" + i;
+  __newRuns.set(owner + "|" + id, a.run);
+  return { id, title: __s(a.title), icon: __s(a.icon), shortcut: __s(a.shortcut), destructive: !!a.destructive, confirm: __s(a.confirm) };
+});
+const __item = (x, i) => {
+  if (typeof x === "string") x = { title: x };
+  const id = __s(x.id) || "i" + i;
+  return {
+    id, title: __s(x.title), subtitle: __s(x.subtitle), icon: __s(x.icon), tint: __s(x.tint),
+    keywords: (x.keywords || []).map(__s), completion: __s(x.completion), accessory: __s(x.accessory),
+    detail: __s(x.detail), actions: __acts(id, x.actions),
+  };
+};
+const __norm = (v, widget, hostFilter) => {
+  if (widget) return Object.assign({ kind: "widget" }, typeof v === "string" ? { title: v } : v);
+  if (v === undefined || v === null) return null;
+  if (typeof v === "string") v = { markdown: v };
+  if (Array.isArray(v)) v = { items: v };
+  const kind = v.kind || (v.fields ? "form" : v.markdown !== undefined ? "detail" : v.columns ? "grid" : "list");
+  const out = Object.assign({}, v, { kind, actions: __acts("", v.actions), loading: !!v.loading, error: __s(v.error) });
+  if (kind === "form") __newRuns.set("|submit", v.submit), delete out.submit;
+  if (kind === "grid") out.items = (v.items || []).map(__item);
+  if (kind === "list") {
+    let n = 0;
+    out.sections = (v.sections || [{ title: v.title, items: v.items }]).map((s) => ({ title: __s(s.title), items: (s.items || []).map((x) => __item(x, n++)) }));
+    out.sections = out.sections.filter((s) => s.items.length > 0);
+    out.detail = out.sections.some((s) => s.items.some((x) => x.detail !== ""));
+    delete out.items;
+  }
+  if (!v.filter) out.filter = hostFilter ? "host" : "plugin";
+  return out;
+};
+
+const __cmd = { fn: null, widget: false, ctx: null, query: "", readsQuery: false, run: 0, error: null };
+const __show = (v) => {
+  __newRuns = new Map();
+  __view = __norm(v, __cmd.widget, !__cmd.readsQuery);
+  __runs = __newRuns;
+};
+const __shell = (extra) => {
+  __view = Object.assign({}, __view || (__cmd.widget ? { kind: "widget", title: "" } : { kind: "list", sections: [], filter: "plugin" }), extra);
+};
+const refresh = () => {
+  if (!__cmd.fn) return;
+  const run = ++__cmd.run;
+  for (const [req, w] of __reqs) if (w.run && w.run < run) { __reqs.delete(req); void __op("httpCancel", { req }); }
+  const ctx = Object.assign({}, __cmd.ctx);
+  Object.defineProperty(ctx, "query", { get() { __cmd.readsQuery = true; return __cmd.query; } });
+  const failed = (e) => { if (run === __cmd.run) __shell({ loading: false, error: __s(e && e.message || e) }); };
+  let out;
+  try { out = __cmd.fn(ctx); } catch (e) { failed(e); return; }
+  if (out && typeof out.then === "function") {
+    __shell({ loading: true, error: "" });
+    return out.then((v) => { if (run === __cmd.run) __show(v); }).catch(failed);
+  }
+  __show(out);
+};
+const __fire = (f, ...args) => {
+  if (typeof f !== "function") return;
+  void Promise.resolve().then(() => f(...args)).catch((e) => { log("error: " + __s(e && e.message)); void toast(__s(e && e.message || e)).catch(() => {}); });
+};
+// The engine has only the well-known symbols; bundled libraries also make their own as property keys.
+let __symbols = 0;
+const __symbol = Object.assign((d) => "@@" + ++__symbols + ":" + __s(d), {
+  for: (k) => "@@" + k, iterator: Symbol.iterator, asyncIterator: Symbol.asyncIterator, toPrimitive: Symbol.toPrimitive, toStringTag: Symbol.toStringTag,
+});
+const __module = { exports: {} };
+const __on = (ev) => {
+  if (ev.type === "init") {
+    __user(__module.exports, __module, (n) => { throw new Error("cannot import '" + n + "': bundle dependencies into the plugin file"); }, __symbol, { Symbol: __symbol, setTimeout, clearTimeout, setInterval, clearInterval, console, fetch });
+    const u = __module.exports, t = ev.ctx.trigger;
+    const name = t.name.replace(/-([a-z0-9])/g, (_, c) => c.toUpperCase());
+    __cmd.widget = t.type === "widget";
+    __cmd.ctx = ev.ctx;
+    __cmd.query = t.arg || "";
+    __cmd.fn = u[name] || u.default;
+    if (typeof __cmd.fn !== "function") throw new Error("the plugin must export a function named '" + name + "'");
+    refresh();
+  } else if (ev.type === "query") {
+    __cmd.query = ev.text;
+    if (__cmd.readsQuery && !ev.composing) refresh();
+  } else if (ev.type === "refresh") refresh();
+  else if (ev.type === "action") {
+    const f = __runs.get(ev.item + "|" + ev.id) || __runs.get("|" + ev.id);
+    __fire(f, ev.item);
+  } else if (ev.type === "submit") __fire(__runs.get("|submit"), ev.fields);
+  else if (ev.type === "tick") {
+    const h = __timers.get(ev.timer);
+    if (h) { if (!h.every) __timers.delete(ev.timer); __fire(h.f); }
+  } else if (ev.type === "done") {
+    const w = __reqs.get(ev.req);
+    __reqs.delete(ev.req);
+    if (w) ev.err ? w.no(__fail(ev.err)) : w.ok(ev.value);
+  }
+};
+return {
+  event: async (ev) => { __on(ev); },
+  reply: async (list) => {
+    for (const r of list) {
+      const w = __wait.get(r.id);
+      __wait.delete(r.id);
+      if (!w) continue;
+      if (r.err) w.no(__fail(r.err));
+      else if (r.req !== undefined) { w.run = __cmd.run; __reqs.set(r.req, w); }
+      else w.ok(r.value);
+    }
+  },
+  flush: () => {
+    const q = __queue;
+    __queue = [];
+    const text = JSON.stringify(__view);
+    if (text === __sent) return { q };
+    __sent = text;
+    return { q, view: __view };
+  },
+};
+"""

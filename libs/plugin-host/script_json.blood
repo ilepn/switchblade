@@ -1,0 +1,307 @@
+/// JSON between a script plugin and the plugin ABI types: events out, views in.
+namespace plugin.host
+
+priv fn js_quote(text: str) -> str { std.json.encode(text) }
+
+priv fn js_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+priv fn js_text(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Number { value: number } => number.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn js_str(value: std.json.Value, key: str) -> str {
+    match js_get(value, key) {
+        .Some(found) => js_text(found),
+        .None => "",
+    }
+}
+
+priv fn js_bool(value: std.json.Value, key: str) -> bool {
+    match js_get(value, key) {
+        .Some(std.json.Value.Bool { value: flag }) => flag,
+        _ => false,
+    }
+}
+
+priv fn js_u64(value: std.json.Value, key: str) -> u64 {
+    (try std.text.parse_u64(js_str(value, key))).ok() ?? 0
+}
+
+priv fn js_u32(value: std.json.Value, key: str) -> u32 {
+    std.num.min(js_u64(value, key), std.u32.MAX.to_u64()).to_u32()
+}
+
+priv fn js_list(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if js_get(value, key) is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn js_pairs(value: std.json.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in js_list(value, key) {
+        if pair is std.json.Value.List { items } && items.len() == 2 {
+            out.push((js_text(items[0]), js_text(items[1])))
+        }
+    }
+    out
+}
+
+priv fn script_error_json(error: plugin.Error) -> str {
+    let kind = match error.kind {
+        .Denied => "Denied",
+        .NotFound => "NotFound",
+        .Timeout => "Timeout",
+        .RateLimited => "RateLimited",
+        .InvalidInput => "InvalidInput",
+        .Tls => "Tls",
+        .Network => "Network",
+        .Quota => "Quota",
+        .Conflict => "Conflict",
+        .Io => "Io",
+    }
+    "{\"kind\":\"$kind\",\"message\":${js_quote(error.detail)}}"
+}
+
+priv fn script_init_json(ctx: plugin.InitContext) -> str {
+    let (kind, name, arg) = match ctx.trigger {
+        .Command { name, arg } => ("command", name.clone(), arg.clone()),
+        .Widget { name } => ("widget", name.clone(), ""),
+        .Inline { name } => ("inline", name.clone(), ""),
+        .Schedule { name } => ("schedule", name.clone(), ""),
+        .Alarm { id } => ("alarm", id.clone(), ""),
+        .Notification { id, .. } => ("notification", id.clone(), ""),
+    }
+    let settings: str = "{"
+    for i in 0..ctx.settings.len() {
+        if i > 0 { settings.push(",") }
+        settings.push("${js_quote(ctx.settings[i].id)}:${js_quote(ctx.settings[i].value)}")
+    }
+    settings.push("}")
+    let selection = js_quote(ctx.selection ?? "")
+    "{\"type\":\"init\",\"ctx\":{\"trigger\":{\"type\":\"$kind\",\"name\":${js_quote(name)},\"arg\":${js_quote(arg)}},\"selection\":$selection,\"settings\":$settings}}"
+}
+
+/// The event as JSON, or an empty string for events scripts do not see.
+priv fn script_event_json(event: plugin.Event) -> str {
+    match event {
+        .Query { text, composing } => "{\"type\":\"query\",\"text\":${js_quote(text)},\"composing\":$composing}",
+        .Action { id, item_id } => "{\"type\":\"action\",\"id\":${js_quote(id)},\"item\":${js_quote(item_id)}}",
+        .Refresh { .. } => "{\"type\":\"refresh\"}",
+        .Tick { id, .. } => "{\"type\":\"tick\",\"timer\":${id.raw}}",
+        .PasteDone { id, result } => match result {
+            .Ok(_) => "{\"type\":\"done\",\"req\":${id.raw},\"value\":null}",
+            .Err(error) => "{\"type\":\"done\",\"req\":${id.raw},\"err\":${script_error_json(error)}}",
+        },
+        .HttpDone { id, result } => match result {
+            .Err(error) => "{\"type\":\"done\",\"req\":${id.raw},\"err\":${script_error_json(error)}}",
+            .Ok(response) => {
+                let headers: str = "{"
+                for i in 0..response.headers.len() {
+                    if i > 0 { headers.push(",") }
+                    headers.push("${js_quote(std.text.lower(response.headers[i].name))}:${js_quote(response.headers[i].value)}")
+                }
+                headers.push("}")
+                let body = js_quote(std.text.from_utf8_lossy(response.body))
+                "{\"type\":\"done\",\"req\":${id.raw},\"value\":{\"status\":${response.status},\"headers\":$headers,\"body\":$body}}"
+            },
+        },
+        .Submit { fields } => {
+            let out: str = "{"
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                let value = match fields[i].value {
+                    .Text(text) => js_quote(text),
+                    .Choice(text) => js_quote(text),
+                    .Bool(flag) => "$flag",
+                }
+                out.push("${js_quote(fields[i].id)}:$value")
+            }
+            out.push("}")
+            "{\"type\":\"submit\",\"fields\":$out}"
+        },
+        _ => "",
+    }
+}
+
+priv fn view_actions(value: std.json.Value) -> Vec<plugin.Action> {
+    let out: Vec<plugin.Action> = []
+    for a in js_list(value, "actions") {
+        out.push(plugin.Action {
+            id: js_str(a, "id"),
+            title: js_str(a, "title"),
+            icon: js_str(a, "icon"),
+            shortcut: js_str(a, "shortcut"),
+            destructive: js_bool(a, "destructive"),
+            confirm: js_str(a, "confirm"),
+        })
+    }
+    out
+}
+
+priv fn view_keywords(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in js_list(value, "keywords") { out.push(js_text(k)) }
+    out
+}
+
+priv fn view_items(value: std.json.Value) -> Vec<plugin.ListItem> {
+    let out: Vec<plugin.ListItem> = []
+    for x in js_list(value, "items") {
+        out.push(plugin.ListItem {
+            id: js_str(x, "id"),
+            title: js_str(x, "title"),
+            subtitle: js_str(x, "subtitle"),
+            icon: js_str(x, "icon"),
+            tint: js_str(x, "tint"),
+            keywords: view_keywords(x),
+            completion: js_str(x, "completion"),
+            accessory: js_str(x, "accessory"),
+            detail_md: js_str(x, "detail"),
+            actions: view_actions(x),
+        })
+    }
+    out
+}
+
+priv fn view_empty(value: std.json.Value) -> Option<plugin.EmptyState> {
+    let empty = js_get(value, "empty") ?? return .None
+    if empty is std.json.Value.Str { value: text } { return .Some(plugin.EmptyState { title: text.clone() }) }
+    .Some(plugin.EmptyState {
+        icon: js_str(empty, "icon"),
+        title: js_str(empty, "title"),
+        message: js_str(empty, "message"),
+    })
+}
+
+priv fn view_filter(value: std.json.Value) -> plugin.FilterMode {
+    if js_str(value, "filter") == "host" { .Host } else { .Plugin }
+}
+
+priv fn view_placeholder(value: std.json.Value) -> str {
+    let text = js_str(value, "placeholder")
+    if text.is_empty() { "Search…" } else { text }
+}
+
+priv fn view_fields(value: std.json.Value) -> Vec<plugin.FormField> {
+    let out: Vec<plugin.FormField> = []
+    for f in js_list(value, "fields") {
+        let id = js_str(f, "id")
+        let label = js_str(f, "label")
+        let placeholder = js_str(f, "placeholder")
+        let error = js_str(f, "error")
+        let kind = js_str(f, "type")
+        if kind == "checkbox" {
+            out.push(.Checkbox { id, label, value: js_bool(f, "value"), error })
+        } else if kind == "secret" {
+            out.push(.Secret { id, label, placeholder, error })
+        } else if kind == "textarea" {
+            out.push(.TextArea { id, label, placeholder, value: js_str(f, "value"), error })
+        } else if kind == "dropdown" {
+            let options: Vec<plugin.ChoiceOption> = []
+            for o in js_list(f, "options") {
+                let plain = js_text(o)
+                options.push(if plain.is_empty() {
+                    plugin.ChoiceOption { value: js_str(o, "value"), label: js_str(o, "label") }
+                } else {
+                    plugin.ChoiceOption { value: plain.clone(), label: plain }
+                })
+            }
+            out.push(.Dropdown { id, label, options: move options, value: js_str(f, "value"), error })
+        } else {
+            out.push(.Text { id, label, placeholder, value: js_str(f, "value"), error })
+        }
+    }
+    out
+}
+
+priv fn script_view(v: std.json.Value) -> Result<plugin.View, str> {
+    if v is .Null { return .Ok(.None) }
+    let kind = js_str(v, "kind")
+    let loading = js_bool(v, "loading")
+    let error = js_str(v, "error")
+    if kind == "list" {
+        let sections: Vec<plugin.Section> = []
+        for s in js_list(v, "sections") {
+            sections.push(plugin.Section { title: js_str(s, "title"), items: view_items(s) })
+        }
+        return .Ok(.List(plugin.ListView {
+            placeholder: view_placeholder(v),
+            filter: view_filter(v),
+            loading,
+            error,
+            sections: move sections,
+            empty: view_empty(v),
+            show_detail: js_bool(v, "detail"),
+            actions: view_actions(v),
+        }))
+    }
+    if kind == "grid" {
+        let items: Vec<plugin.GridItem> = []
+        for x in view_items(v) {
+            items.push(plugin.GridItem {
+                id: x.id.clone(),
+                title: x.title.clone(),
+                subtitle: x.subtitle.clone(),
+                icon: x.icon.clone(),
+                tint: x.tint.clone(),
+                keywords: x.keywords.clone(),
+                actions: x.actions.clone(),
+            })
+        }
+        return .Ok(.Grid(plugin.GridView {
+            placeholder: view_placeholder(v),
+            filter: view_filter(v),
+            loading,
+            error,
+            columns: std.num.clamp(js_u64(v, "columns"), 1, 12).to_u8(),
+            items: move items,
+            empty: view_empty(v),
+            actions: view_actions(v),
+        }))
+    }
+    if kind == "detail" {
+        let metadata: Vec<plugin.MetaRow> = []
+        for m in js_list(v, "metadata") { metadata.push(plugin.MetaRow { label: js_str(m, "label"), value: js_str(m, "value") }) }
+        return .Ok(.Detail(plugin.DetailView {
+            title: js_str(v, "title"),
+            loading,
+            error,
+            markdown: js_str(v, "markdown"),
+            metadata: move metadata,
+            actions: view_actions(v),
+        }))
+    }
+    if kind == "form" {
+        let submit = js_str(v, "submitLabel")
+        return .Ok(.Form(plugin.FormView {
+            title: js_str(v, "title"),
+            submit_label: if submit.is_empty() { "Submit" } else { submit },
+            loading,
+            fields: view_fields(v),
+            error,
+            actions: view_actions(v),
+        }))
+    }
+    if kind == "widget" {
+        return .Ok(.Widget(plugin.WidgetCard {
+            title: js_str(v, "title"),
+            value: js_str(v, "value"),
+            detail: js_str(v, "detail"),
+            icon: js_str(v, "icon"),
+            loading,
+            error,
+            command: js_str(v, "command"),
+            arg: js_str(v, "arg"),
+        }))
+    }
+    .Err("unknown view kind '$kind'")
+}
